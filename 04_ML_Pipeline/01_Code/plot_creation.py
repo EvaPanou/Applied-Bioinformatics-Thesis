@@ -15,8 +15,12 @@ import logging
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
+from matplotlib.patches import Ellipse
 
 from sklearn.metrics import confusion_matrix
+from sklearn.decomposition import PCA
+from sklearn.preprocessing import StandardScaler
 
 from configurations import CB_BLUE, CB_ORANGE, CB_GREY
 from requirements import HAS_SHAP
@@ -63,6 +67,229 @@ def save_figure(fig: plt.Figure, save_path: Path, log: logging.Logger | None = N
     fig.savefig(save_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
     log.info("saved plot -> %s", save_path)
+
+
+# --------------------------------------------------------------------
+# dream (DEG) plots -- training donors only
+# --------------------------------------------------------------------
+
+# Volcano plot: in order to see where the candidate genes sit among all genes
+def plot_dream_volcano(
+    dream_results: pd.DataFrame,
+    candidate_genes: list[str],
+    fdr_threshold: float,
+    logfc_threshold: float,
+    out_dir: Path,
+    log: logging.Logger | None = None,
+    n_labels: int = 10,
+) -> None:
+    """
+    Volcano plot of the full dream results (training donors only).
+
+    x = log2 fold change (SLE vs Healthy), y = -log10(adjusted p-value).
+    Every gene is drawn; the candidate genes (the ones that passed both
+    cut-offs) are coloured, and the n_labels most significant are named.
+    Dashed lines mark the FDR and |log2FC| cut-offs.
+
+    Expected columns in dream_results: Gene, logFC, adj.P.Val
+    """
+    log = get_log(log)
+
+    needed = {"Gene", "logFC", "adj.P.Val"}
+    missing = needed - set(dream_results.columns)
+    if missing:
+        log.warning("plot_dream_volcano skipped: missing columns %s", sorted(missing))
+        return
+
+    fig_dir = ensure_figures_dir(out_dir)
+    df = dream_results.copy()
+    # adj.P.Val can be exactly 0 for very strong genes; clip so -log10 stays finite
+    df["neg_log10_fdr"] = -np.log10(df["adj.P.Val"].clip(lower=1e-300))
+    is_candidate = df["Gene"].isin(candidate_genes)
+
+    fig, ax = plt.subplots(figsize=(7, 6))
+    ax.scatter(
+        df.loc[~is_candidate, "logFC"],
+        df.loc[~is_candidate, "neg_log10_fdr"],
+        s=6, color=CB_GREY, alpha=0.5, label=f"Other genes (n={int((~is_candidate).sum())})",
+    )
+    ax.scatter(
+        df.loc[is_candidate, "logFC"],
+        df.loc[is_candidate, "neg_log10_fdr"],
+        s=14, color=CB_BLUE, alpha=0.9, label=f"Candidate genes (n={int(is_candidate.sum())})",
+    )
+
+    ax.axhline(-np.log10(fdr_threshold), linestyle="--", color="black", linewidth=0.8)
+    ax.axvline(logfc_threshold, linestyle="--", color="black", linewidth=0.8)
+    ax.axvline(-logfc_threshold, linestyle="--", color="black", linewidth=0.8)
+
+    # Name the most significant candidate genes
+    top = df.loc[is_candidate].sort_values("adj.P.Val").head(n_labels)
+    for _, row in top.iterrows():
+        ax.annotate(row["Gene"], (row["logFC"], row["neg_log10_fdr"]),
+                    fontsize=7, xytext=(3, 3), textcoords="offset points")
+
+    ax.set_title("dream SLE vs Healthy (training donors)")
+    ax.set_xlabel("log2 fold change (SLE vs Healthy)")
+    ax.set_ylabel("-log10(adjusted p-value)")
+    ax.grid(alpha=0.3)
+    ax.legend(loc="upper left", fontsize=8)
+
+    save_figure(fig, fig_dir / "01_dream_volcano.png", log)
+
+
+# MA plot: in order to see whether the candidate genes depend on expression level
+def plot_dream_ma(
+    dream_results: pd.DataFrame,
+    candidate_genes: list[str],
+    logfc_threshold: float,
+    out_dir: Path,
+    log: logging.Logger | None = None,
+) -> None:
+    """
+    MA plot of the full dream results (training donors only).
+
+    x = average expression (AveExpr from dream), y = log2 fold change.
+    Candidate genes are coloured; dashed lines mark the |log2FC| cut-off.
+
+    Expected columns in dream_results: Gene, logFC, AveExpr
+    """
+    log = get_log(log)
+
+    needed = {"Gene", "logFC", "AveExpr"}
+    missing = needed - set(dream_results.columns)
+    if missing:
+        log.warning("plot_dream_ma skipped: missing columns %s", sorted(missing))
+        return
+
+    fig_dir = ensure_figures_dir(out_dir)
+    df = dream_results
+    is_candidate = df["Gene"].isin(candidate_genes)
+
+    fig, ax = plt.subplots(figsize=(7, 6))
+    ax.scatter(
+        df.loc[~is_candidate, "AveExpr"],
+        df.loc[~is_candidate, "logFC"],
+        s=6, color=CB_GREY, alpha=0.5, label=f"Other genes (n={int((~is_candidate).sum())})",
+    )
+    ax.scatter(
+        df.loc[is_candidate, "AveExpr"],
+        df.loc[is_candidate, "logFC"],
+        s=14, color=CB_BLUE, alpha=0.9, label=f"Candidate genes (n={int(is_candidate.sum())})",
+    )
+
+    ax.axhline(0, color="black", linewidth=0.8)
+    ax.axhline(logfc_threshold, linestyle="--", color="black", linewidth=0.8)
+    ax.axhline(-logfc_threshold, linestyle="--", color="black", linewidth=0.8)
+
+    ax.set_title("dream MA plot (training donors)")
+    ax.set_xlabel("Average expression (AveExpr)")
+    ax.set_ylabel("log2 fold change (SLE vs Healthy)")
+    ax.grid(alpha=0.3)
+    ax.legend(loc="upper right", fontsize=8)
+
+    save_figure(fig, fig_dir / "01_dream_MA.png", log)
+
+
+# --------------------------------------------------------------------
+# PCA: all genes vs candidate genes (visual check only, no test)
+# --------------------------------------------------------------------
+
+def _add_condition_ellipse(ax, points: np.ndarray, color: str) -> None:
+    """
+    Draw a 95% confidence ellipse around one group's PC1/PC2 points
+    (same idea as stat_ellipse in the old R PCA plots).
+    """
+    if len(points) < 3:
+        return
+    cov = np.cov(points, rowvar=False)
+    eigenvalues, eigenvectors = np.linalg.eigh(cov)
+    order = eigenvalues.argsort()[::-1]
+    eigenvalues, eigenvectors = eigenvalues[order], eigenvectors[:, order]
+    angle = np.degrees(np.arctan2(eigenvectors[1, 0], eigenvectors[0, 0]))
+    scale = np.sqrt(5.991)  # chi-square, 2 degrees of freedom, 95%
+    width, height = 2 * scale * np.sqrt(eigenvalues)
+    ax.add_patch(Ellipse(points.mean(axis=0), width, height, angle=angle,
+                         fill=False, color=color, linewidth=1.5))
+
+
+def plot_pca_all_vs_candidates(
+    X_all_genes: pd.DataFrame,
+    candidate_genes: list[str],
+    y: pd.Series,
+    time_labels: pd.Series,
+    donor_set_name: str,
+    file_name: str,
+    out_dir: Path,
+    log: logging.Logger | None = None,
+) -> None:
+    """
+    Two PCA panels side by side on the same samples:
+    left = all genes ("before"), right = candidate genes only ("after").
+
+    Colour = Condition (1 = SLE, 0 = Healthy), marker = timepoint,
+    95% ellipse per Condition. Genes are centred and scaled; genes with
+    zero variance in these samples are dropped first.
+
+    Visual check only, nothing here feeds back into the pipeline.
+    """
+    log = get_log(log)
+
+    y = pd.Series(np.asarray(y)).astype(int)
+    time_labels = pd.Series(np.asarray(time_labels)).astype(str)
+    # Timepoints in pregnancy order (any other label goes at the end)
+    time_order = ["<16 weeks", "16-23 weeks", "24-31 weeks", "32-40 weeks", "PP"]
+    time_levels = [t for t in time_order if t in set(time_labels)]
+    time_levels += sorted(set(time_labels) - set(time_order))
+    markers = ["o", "s", "^", "D", "v", "P", "X"]
+    marker_for = {t: markers[i % len(markers)] for i, t in enumerate(time_levels)}
+    colour_for = {1: CB_BLUE, 0: CB_ORANGE}
+    name_for = {1: "SLE", 0: "Healthy"}
+
+    panels = [
+        ("All genes", X_all_genes),
+        ("Candidate genes", X_all_genes[candidate_genes]),
+    ]
+
+    fig_dir = ensure_figures_dir(out_dir)
+    fig, axes = plt.subplots(1, 2, figsize=(13, 6))
+
+    for ax, (panel_name, X_panel) in zip(axes, panels):
+        X_panel = X_panel.loc[:, X_panel.std(axis=0) > 0]
+        if X_panel.shape[1] < 2:
+            ax.set_title(f"{panel_name}: fewer than 2 genes, PCA skipped")
+            continue
+
+        X_scaled = StandardScaler().fit_transform(X_panel)
+        pca = PCA(n_components=2).fit(X_scaled)
+        pcs = pca.transform(X_scaled)
+        var = pca.explained_variance_ratio_ * 100
+
+        for cls in [0, 1]:
+            for t in time_levels:
+                mask = ((y == cls) & (time_labels == t)).to_numpy()
+                if mask.any():
+                    ax.scatter(pcs[mask, 0], pcs[mask, 1], s=18, alpha=0.7,
+                               color=colour_for[cls], marker=marker_for[t])
+            _add_condition_ellipse(ax, pcs[(y == cls).to_numpy()], colour_for[cls])
+
+        ax.set_title(f"{panel_name} (n genes = {X_panel.shape[1]})")
+        ax.set_xlabel(f"PC1 ({var[0]:.1f}%)")
+        ax.set_ylabel(f"PC2 ({var[1]:.1f}%)")
+        ax.grid(alpha=0.3)
+
+    # One shared legend: colours for Condition, markers for timepoint
+    handles = [Line2D([0], [0], marker="o", linestyle="", color=colour_for[c], label=name_for[c])
+               for c in [1, 0]]
+    handles += [Line2D([0], [0], marker=marker_for[t], linestyle="", color="black", label=t)
+                 for t in time_levels]
+    fig.suptitle(f"PCA, {donor_set_name}: all genes vs candidate genes")
+    fig.tight_layout()
+    # Legend under both panels, so it never covers any points
+    fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.0),
+               ncol=len(handles), fontsize=8, frameon=False)
+
+    save_figure(fig, fig_dir / file_name, log)
 
 
 # --------------------------------------------------------------------
@@ -549,7 +776,8 @@ def plot_roc_curve(
 
     label = f"AUC = {holdout_metrics['auc']:.3f}"
     if ci_info is not None and {"ci_lo", "ci_hi"}.issubset(ci_info.keys()):
-        label += f" (95% CI {ci_info['ci_lo']:.3f}-{ci_info['ci_hi']:.3f})"
+        unit = ci_info.get("resampling_unit", "donor")  # "donor" when whole donors were resampled
+        label += f" (95% CI {ci_info['ci_lo']:.3f}-{ci_info['ci_hi']:.3f}, {unit} bootstrap)"
 
     ax.plot(
         holdout_metrics["fpr"],
@@ -603,13 +831,16 @@ def plot_roc_curve_with_lr(
     fig_dir = ensure_figures_dir(out_dir)
     fig, ax = plt.subplots(figsize=(6, 6))
 
+    # Both intervals are computed the same way (see bootstrap_auc_ci)
+    unit = ci_info.get("resampling_unit", "donor") if ci_info is not None else "donor"
+
     main_label = f"Winning model AUC = {holdout_metrics['auc']:.3f}"
     if ci_info is not None and {"ci_lo", "ci_hi"}.issubset(ci_info.keys()):
-        main_label += f" (95% CI {ci_info['ci_lo']:.3f}-{ci_info['ci_hi']:.3f})"
+        main_label += f" (95% CI {ci_info['ci_lo']:.3f}-{ci_info['ci_hi']:.3f}, {unit} bootstrap)"
 
     lr_label = f"LR comparator AUC = {lr_holdout['auc']:.3f}"
     if lr_comparison is not None and {"ci_lo", "ci_hi"}.issubset(lr_comparison.keys()):
-        lr_label += f" (95% CI {lr_comparison['ci_lo']:.3f}-{lr_comparison['ci_hi']:.3f})"
+        lr_label += f" (95% CI {lr_comparison['ci_lo']:.3f}-{lr_comparison['ci_hi']:.3f}, {unit} bootstrap)"
 
     ax.plot(
         holdout_metrics["fpr"],

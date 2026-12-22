@@ -3,15 +3,19 @@ SLE Diagnostic Gene Signature Pipeline
 
 Goal:
 Build a donor-aware diagnostic classifier pipeline for SLE from whole-blood
-microarray data, starting from a 44-gene candidate set (Method_All_Union)
-produced by the upstream 3-method DGE consensus (Methods A/B/C).
+microarray data, starting from the full filtered gene matrix (9,055 genes).
+The candidate genes are chosen by dream on the training donors only, inside
+this run, so the held-out donors never influence gene selection.
 
 Main stages:
 1. Setup and logging
 2. Data loading and sealed donor split
+2b. DEG on the training donors (dream, run in R) -> candidate genes,
+    volcano + MA plots, PCA of the training donors (visual check)
 3. Feature selection and outer cross-validation benchmarking
 4. Final signature construction and bootstrap Boruta stability
 5. Held-out evaluation
+6. PCA of the held-out donors (visual check only, after the evaluation)
 """
 
 # Import Step - installs prerequisites (req script + Python Standard Library packages)
@@ -136,6 +140,57 @@ def main() -> None:  # This function returns no actual values; it just formulate
     )
 
     log.info("saved -> 01_split_summary.json")  # Confirm that the split summary file was written successfully
+
+    # ------------------------------------------------------------------------------
+    # Section 1b: DEG on the training donors only (dream, run in R)
+    # ------------------------------------------------------------------------------
+    log.info("-" * 70)
+    log.info("Section 1b: dream DEG on the training donors")
+    log.info("-" * 70)
+
+    candidate_genes = helpers.run_training_dream_deg(
+        df,
+        gene_cols,
+        donors_split,
+        logger=log,
+    )
+
+    # dream plots: volcano + MA from the full dream results (training donors only)
+    dream_results = pd.read_csv(config.DEG_RESULTS_PATH, sep="\t")
+    plots.plot_dream_volcano(
+        dream_results, candidate_genes,
+        config.DEG_FDR_THRESHOLD, config.DEG_LOGFC_THRESHOLD,
+        out_dir, log,
+    )
+    plots.plot_dream_ma(dream_results, candidate_genes, config.DEG_LOGFC_THRESHOLD, out_dir, log)
+
+    # Extra visual check (not needed for the analysis): PCA of all genes vs
+    # candidate genes on the TRAINING donors. The candidates were chosen on
+    # these same donors, so a clear SLE/Healthy split here is expected by construction.
+    dev_mask = donors.isin(donors_split["dev_donors"])
+    plots.plot_pca_all_vs_candidates(
+        X_all_genes=donors_split["X_dev"],
+        candidate_genes=candidate_genes,
+        y=donors_split["y_dev"],
+        time_labels=df.loc[dev_mask, config.TIMEPOINT_LABEL_COL].reset_index(drop=True),
+        donor_set_name="training donors",
+        file_name="01_dream_PCA_training.png",
+        out_dir=out_dir,
+        log=log,
+    )
+
+    # Keep the held-out matrix with ALL genes, untouched, for the held-out PCA
+    # that is drawn only at the very end, after the final evaluation.
+    X_hold_all_genes = donors_split["X_hold"]
+
+    # From here on, every matrix holds only the candidate genes.
+    # The held-out matrix is restricted to the same genes, chosen without it.
+    donors_split["X_dev"] = donors_split["X_dev"][candidate_genes]
+    donors_split["X_hold"] = donors_split["X_hold"][candidate_genes]
+    log.info(
+        "Development and held-out matrices restricted to %d candidate genes",
+        len(candidate_genes),
+    )
 
     # ------------------------------------------------------------------------------
     # Section 2: Outer cross-validation on the development set only.
@@ -364,13 +419,15 @@ def main() -> None:  # This function returns no actual values; it just formulate
     holdout_metrics["tpr"] = tpr.tolist()
 
 
-    # Held-out AUC bootstrap confidence interval.
+    # Held-out AUC bootstrap confidence interval, resampling whole donors
+    # (all samples of a drawn donor together), since a donor's samples are not independent.
     ci_info = helpers.bootstrap_auc_ci(
         y_true=np.asarray(holdout_metrics["y_true"]),
         y_proba=np.asarray(holdout_metrics["y_proba"]),
         n_bootstrap=config.N_HOLDOUT_BOOTSTRAP,
         seed=config.SEED,
         logger=log,
+        donors=donors_split["donors_hold"],
     )
 
 
@@ -379,6 +436,7 @@ def main() -> None:  # This function returns no actual values; it just formulate
     holdout_metrics["auc_ci_lower"] = ci_info["ci_lo"]
     holdout_metrics["auc_ci_upper"] = ci_info["ci_hi"]
     holdout_metrics["n_auc_bootstrap"] = ci_info["n_valid_bootstrap"]
+    holdout_metrics["auc_ci_resampling"] = ci_info["resampling_unit"]
 
     # Log a user-friendly held-out summary block.
     log.info("PART A: Held-Out Summary")
@@ -418,8 +476,9 @@ def main() -> None:  # This function returns no actual values; it just formulate
     )
 
     log.info(
-        "  NOTE: AUC 95%% CI computed by %d-iteration bootstrap on held-out predictions.",
+        "  NOTE: AUC 95%% CI computed by %d-iteration bootstrap on held-out predictions, resampling %ss.",
         holdout_metrics["n_auc_bootstrap"],
+        holdout_metrics["auc_ci_resampling"],
     )
 
 
@@ -478,6 +537,7 @@ def main() -> None:  # This function returns no actual values; it just formulate
                 n_bootstrap=config.N_HOLDOUT_BOOTSTRAP,
                 seed=config.SEED,
                 logger=log,
+                donors=donors_split["donors_hold"],
             )
 
             # Store everything needed for plotting and saving
@@ -494,7 +554,7 @@ def main() -> None:  # This function returns no actual values; it just formulate
                 lr_holdout["auc"],
                 lr_ci["ci_lo"],
                 lr_ci["ci_hi"],
-                lr_holdout["accuracy"],
+                lr_holdout["f1"],
             )
 
         except Exception as exc:
@@ -605,6 +665,7 @@ def main() -> None:  # This function returns no actual values; it just formulate
             "auc_ci_lower": holdout_metrics["auc_ci_lower"],
             "auc_ci_upper": holdout_metrics["auc_ci_upper"],
             "n_auc_bootstrap": holdout_metrics["n_auc_bootstrap"],
+            "auc_ci_resampling": holdout_metrics["auc_ci_resampling"],
             "sensitivity": holdout_metrics["sensitivity"],
             "specificity": holdout_metrics["specificity"],
             "accuracy": holdout_metrics["accuracy"],
@@ -701,6 +762,29 @@ def main() -> None:  # This function returns no actual values; it just formulate
             plots.plot_shap_beeswarm(final_shap_values, Xs_df, out_dir, log)
         except Exception as exc:
             log.warning("SHAP beeswarm skipped: %s", exc)
+
+
+    # -----------------------------------------------------------------------
+    # Section 5: held-out PCA (visual check only, after the final evaluation)
+    # -----------------------------------------------------------------------
+    # Drawn last on purpose: the model, panel and held-out metrics are all
+    # final above, so looking at the held-out donors here cannot influence
+    # any choice. The candidate genes were chosen without these donors.
+    log.info("-" * 70)
+    log.info("Section 5: held-out PCA (visual check only)")
+    log.info("-" * 70)
+
+    hold_mask = donors.isin(donors_split["hold_donors"])
+    plots.plot_pca_all_vs_candidates(
+        X_all_genes=X_hold_all_genes,
+        candidate_genes=candidate_genes,
+        y=donors_split["y_hold"],
+        time_labels=df.loc[hold_mask, config.TIMEPOINT_LABEL_COL].reset_index(drop=True),
+        donor_set_name="held-out donors",
+        file_name="05_heldout_PCA.png",
+        out_dir=out_dir,
+        log=log,
+    )
 
 
 if __name__ == "__main__":
