@@ -34,8 +34,11 @@
 # (DEG on training donors, inside the ML training pipeline).
 #
 # HOW TO RUN
-#   On your laptop: open in RStudio, check PROJECT_DIR in FILE PATHS, then Source.
-#   On an HPC cluster: run "Rscript 01_Time_Effect_Analysis.R" from a job script;
+#   Google Colab (R runtime): upload this script's two 00_ input files to the
+#   Files panel (/content), paste the whole script into ONE cell and run it.
+#   Missing packages are installed automatically, and /content is used as the folder.
+#   Laptop: open in RStudio and Source. Missing packages are installed the first time.
+#   HPC cluster: run "Rscript 01_Time_Effect_Analysis.R" from a job script and
 #   set the environment variable TIME_EFFECT_DIR to this folder on the cluster.
 # Slow parts: PERMANOVA permutations (Step 3), the correlation estimates
 # (Steps 4 and 6) and variancePartition (Step 7). Steps 3 and 7 run on
@@ -43,11 +46,23 @@
 
 # ---- INSTALLATIONS ------------------
 # =====================================
-# turn into comment once you have installed each of these once
+# Installs only the packages that are missing, so on later runs this is instant.
+# On Colab every new session starts empty, so the first run there takes
+# 15-30 minutes (variancePartition brings many dependencies).
 
-# install.packages(c("data.table", "ggplot2", "vegan"), dependencies = TRUE)
-# if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager")
-# BiocManager::install(c("limma", "variancePartition", "BiocParallel"))
+needed_cran <- c("data.table", "ggplot2", "vegan", "BiocManager")
+missing_cran <- needed_cran[!sapply(needed_cran, requireNamespace, quietly = TRUE)]
+if (length(missing_cran) > 0) {
+  message("Installing missing CRAN packages: ", paste(missing_cran, collapse = ", "))
+  install.packages(missing_cran)
+}
+
+needed_bioc <- c("limma", "variancePartition", "BiocParallel")
+missing_bioc <- needed_bioc[!sapply(needed_bioc, requireNamespace, quietly = TRUE)]
+if (length(missing_bioc) > 0) {
+  message("Installing missing Bioconductor packages: ", paste(missing_bioc, collapse = ", "))
+  BiocManager::install(missing_bioc, update = FALSE, ask = FALSE)
+}
 
 suppressPackageStartupMessages({
   library(data.table)        # fast data import/export
@@ -62,10 +77,18 @@ suppressPackageStartupMessages({
 # ===========================================
 # Steps 3 (PERMANOVA) and 7 (variancePartition) can split their work across
 # several CPU cores.
-#   Free Google Colab: 2 cores. Laptop: 3 (each extra core is an extra copy of R in memory).
 #   HPC: the job scheduler (SLURM) says how many cores the job was given,
-#        through SLURM_CPUS_PER_TASK; that number is used automatically.
-N_CORES <- as.integer(Sys.getenv("SLURM_CPUS_PER_TASK", unset = "2"))
+#        through SLURM_CPUS_PER_TASK; that number is used.
+#   Colab / other Linux: all cores the machine has.
+#   Windows laptop: 3 (each extra core is an extra copy of R in memory).
+if (nzchar(Sys.getenv("SLURM_CPUS_PER_TASK"))) {
+  N_CORES <- as.integer(Sys.getenv("SLURM_CPUS_PER_TASK"))
+} else if (.Platform$OS.type == "windows") {
+  N_CORES <- 3
+} else {
+  N_CORES <- parallel::detectCores()
+}
+message("Using ", N_CORES, " CPU core(s)")
 
 # Windows (laptop) needs "socket" workers; Linux/HPC can use faster "forked" workers.
 # Set N_CORES to 1 above to go back to one core (the old, safe default).
@@ -83,10 +106,19 @@ BiocParallel::register(PARALLEL_BACKEND)
 # ==========================================
 # All input files sit in this folder, named 00_..., as in the other folders.
 
-# Laptop: the path below. HPC: set TIME_EFFECT_DIR to this folder's path on the cluster.
-PROJECT_DIR <- Sys.getenv("TIME_EFFECT_DIR",
-                          unset = "C:/Users/evapa/Desktop/AppBio/Thesis/Git_Repo/Applied-Bioinformatics-Thesis/02_Time_Effect_Analysis")
+# Folder used, in this order:
+#   1. TIME_EFFECT_DIR, if set (HPC)
+#   2. /content, if running on Google Colab
+#   3. the laptop path below
+if (nzchar(Sys.getenv("TIME_EFFECT_DIR"))) {
+  PROJECT_DIR <- Sys.getenv("TIME_EFFECT_DIR")
+} else if (dir.exists("/content")) {
+  PROJECT_DIR <- "/content"
+} else {
+  PROJECT_DIR <- "C:/Users/evapa/Desktop/AppBio/Thesis/Git_Repo/Applied-Bioinformatics-Thesis/02_Time_Effect_Analysis"
+}
 setwd(PROJECT_DIR)
+message("Working folder: ", PROJECT_DIR)
 EXPR_FILE <- "00_final_filtered_expression_non_NP_donors.tsv"  # from 01_RawData_&_PCA: 9,055 genes x 475 samples, log2
 META_FILE <- "00_non_NP_metadata.csv"                           # sample metadata (489 rows; 475 match the expression file)
 
@@ -117,8 +149,8 @@ RACE      <- "Race"
 AGE       <- "Age"
 # TEST MODE: use only the first N genes so the run is quick (code check only).
 # Set to NULL for the real run -- results from a test run are NOT thesis results.
-TEST_N_GENES <- 500        # quick test run
-# TEST_N_GENES <- NULL     # FULL RUN
+# TEST_N_GENES <- 500      # quick test run
+TEST_N_GENES <- NULL       # FULL RUN
 
 TIME_POINT_LEVELS <- c("<16 weeks", "16-23 weeks", "24-31 weeks", "32-40 weeks", "PP")
 
@@ -127,15 +159,15 @@ SEED          <- 42
 
 # Step 3: PERMANOVA permutations (999 -> smallest possible p = 0.001)
 RUN_PERMANOVA          <- TRUE
-PERMANOVA_PERMUTATIONS <- 9        # quick test run
-# PERMANOVA_PERMUTATIONS <- 999    # FULL RUN
+# PERMANOVA_PERMUTATIONS <- 9      # quick test run
+PERMANOVA_PERMUTATIONS <- 999      # FULL RUN
 
 # Step 5: within-donor shuffles of the timepoint labels.
 # 10 for a quick test run. With 10 shuffles the smallest possible p is
 # 1/11 = 0.09, so the test cannot reach significance yet -- switch to 100
 # for the real run (smallest possible p = 1/101 = 0.0099).
-N_PERMUTATIONS <- 1          # quick test run
-# N_PERMUTATIONS <- 100      # FULL RUN
+# N_PERMUTATIONS <- 1        # quick test run
+N_PERMUTATIONS <- 100        # FULL RUN
 
 # Step 7: variancePartition (one mixed model per gene -- slow)
 RUN_VARIANCE_PARTITION <- TRUE
@@ -635,6 +667,14 @@ run_time_effect_analysis <- function() {
   
   message("[9/9] Done. Results saved under: ", OUTPUT_DIRECTORY)
   print(time_effect_summary, row.names = FALSE)
+  
+  # On Colab, pack the results into one zip file to download from the Files panel
+  # (Colab deletes everything when the session ends).
+  if (PROJECT_DIR == "/content") {
+    if (file.exists("02_Results.zip")) file.remove("02_Results.zip")   # replace an older zip instead of adding to it
+    utils::zip("02_Results.zip", OUTPUT_DIRECTORY)
+    message("Colab: results packed into /content/02_Results.zip -- right-click it in the Files panel and Download.")
+  }
 }
 
 
