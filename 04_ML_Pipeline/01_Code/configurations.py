@@ -127,3 +127,37 @@ FINAL_PEARSON_THRESHOLD = 0.90
 # -------------------------------------
 N_PERMUTATIONS         = 200
 N_HOLDOUT_BOOTSTRAP    = 200
+
+
+# DEG on the training donors (dream, run in R)
+# ----------------------------------------------
+# sle_pipeline.py calls the R script below through Rscript, right after the
+# donor split. Only the training donors' samples are written out for it, so
+# the held-out donors can never influence which genes are chosen.
+
+# Full path to Rscript.exe on your computer. To find it, run this in the
+# RStudio Console and paste what it prints between the quotes below:
+#   normalizePath(file.path(R.home("bin"), "Rscript.exe"))
+RSCRIPT_PATH = r"C:\Program Files\R\R-4.6.1\bin\x64\Rscript.exe"
+
+DREAM_SCRIPT = CODE_DIR / "DEG_with_dream.R"          # the R script, saved next to this file
+
+# dream model (decision D1): time_point as a covariate, donor as a random effect
+#   True  -> ~ 0 + Condition + time_point + (1 | Donor_id)
+#   False -> ~ 0 + Condition + (1 | Donor_id)
+DEG_INCLUDE_TIME = True
+
+# Cut-offs for the candidate genes (same as the old Method C)
+DEG_FDR_THRESHOLD   = 0.05
+DEG_LOGFC_THRESHOLD = 1.0       # |log2 fold change| must be above this
+
+# dream takes hours. True = if dream already ran on exactly the same training
+# samples with the same model, reuse its saved results instead of rerunning it.
+REUSE_SAVED_DEG = True
+
+# Files written in 02_Output (prefix 01_, since this step belongs to the split stage)
+DEG_SAMPLES_PATH    = OUTPUT_DIR / "01_dream_training_samples.tsv"    # training samples + metadata given to R
+DEG_EXPRESSION_PATH = OUTPUT_DIR / "01_dream_training_expression.tsv" # temporary, deleted after dream finishes
+DEG_RESULTS_PATH    = OUTPUT_DIR / "01_dream_full_results.tsv"        # one row per gene, written by R
+DEG_SETTINGS_PATH   = OUTPUT_DIR / "01_dream_settings.json"           # what the saved results were made with
+DEG_CANDIDATES_PATH = OUTPUT_DIR / "01_dream_candidate_genes.csv"     # genes passing the cut-offs

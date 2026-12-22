@@ -1,4 +1,3 @@
-
 """
 =============================================================================
 requirements.py
@@ -9,10 +8,11 @@ WHAT THIS FILE DOES:
   do not have to repeat all of these import lines.
 
 BEFORE YOU RUN THE PIPELINE (one time only):
-  Install the packages by opening a terminal in this folder and running:
+  Install the packages by opening a terminal in the 05_ML_Pipeline folder
+  (one level above this script) and running:
 
-      pip install -r requirements.txt 
-      # txt file within this directory, for mass installation of required packages
+      pip install -r 00_requirements.txt
+      # 00_requirements.txt sits in 05_ML_Pipeline and lists the packages to install
 
 WHERE THIS FILE MUST BE SAVED:
   In the same directory as sle_pipeline.py, otherwise the imports will not work.
@@ -26,6 +26,8 @@ import json                          # read and write the .json output files
 import logging                       # write progress messages to the log file
 import os                            # talk to the operating system (e.g. set the seed)
 import random                        # Python's built-in random-number generator
+import shutil                        # check that the Rscript program can be found
+import subprocess                    # run the R dream script from Python
 from collections import Counter      # quick way to count how many of each label
 from dataclasses import dataclass    # tidy way to bundle related values into one object
 from pathlib import Path             # handle file paths safely on any operating system
