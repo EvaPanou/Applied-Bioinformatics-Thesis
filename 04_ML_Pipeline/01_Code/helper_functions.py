@@ -274,6 +274,141 @@ def make_sealed_donor_split(
 
 
 # ---------------------------------------------------------------------------
+# DEG on the training donors (dream, run in R through Rscript)
+# ---------------------------------------------------------------------------
+
+def run_training_dream_deg(
+    df: pd.DataFrame,
+    gene_columns: list[str],
+    split: dict,
+    logger: logging.Logger | None = None,
+) -> list[str]:
+    """
+    Choose the candidate genes with dream, using the training donors only.
+
+    Steps:
+    1. Take the training donors' samples from the full table.
+    2. Write their expression (genes x samples) and their metadata to 02_Output.
+       Held-out samples are never written, so R never sees them.
+    3. Run DEG_with_dream.R through Rscript (skipped if REUSE_SAVED_DEG is
+       True and dream already ran on exactly the same samples and model).
+    4. Read dream's full results and keep the genes with
+       adj.P.Val < DEG_FDR_THRESHOLD and |logFC| > DEG_LOGFC_THRESHOLD.
+
+    Returns the candidate gene names, most significant first.
+    """
+    log = logger or logging.getLogger()
+
+    # 1. Training samples only
+    train_mask = df[DONOR_ID_COL].astype(str).isin(split["dev_donors"])
+    train_df = df.loc[train_mask].reset_index(drop=True)
+
+    # Safety check: no held-out donor may reach the DEG step
+    assert_no_donor_leakage(
+        train_df[DONOR_ID_COL].astype(str).unique(),
+        split["hold_donors"],
+        "dream DEG",
+    )
+
+    training_samples = train_df[
+        [SAMPLE_ID_COL, DONOR_ID_COL, LABEL_TEXT_COL, TIMEPOINT_LABEL_COL]
+    ]
+    log.info(
+        "dream input: %d training samples from %d training donors (held-out samples not written)",
+        len(training_samples),
+        training_samples[DONOR_ID_COL].nunique(),
+    )
+
+    # What the saved results must match to be reused
+    current_settings = {
+        "include_time": bool(DEG_INCLUDE_TIME),
+        "training_samples": sorted(training_samples[SAMPLE_ID_COL].astype(str).tolist()),
+    }
+
+    can_reuse = False
+    if REUSE_SAVED_DEG and DEG_RESULTS_PATH.exists() and DEG_SETTINGS_PATH.exists():
+        with open(DEG_SETTINGS_PATH, "r", encoding="utf-8") as f:
+            saved_settings = json.load(f)
+        can_reuse = saved_settings == current_settings
+
+    if can_reuse:
+        log.info("Reusing saved dream results (same training samples and model): %s", DEG_RESULTS_PATH.name)
+
+    else:
+        # 2. Write R's inputs
+        training_samples.to_csv(DEG_SAMPLES_PATH, sep="\t", index=False)
+
+        expression_for_r = train_df.set_index(SAMPLE_ID_COL)[gene_columns].T
+        expression_for_r.index.name = "Gene"
+        expression_for_r.to_csv(DEG_EXPRESSION_PATH, sep="\t")
+
+        # 3. Run the R script
+        rscript = shutil.which(str(RSCRIPT_PATH))
+        if rscript is None:
+            raise FileNotFoundError(
+                f"Rscript not found at: {RSCRIPT_PATH}. "
+                f"Set RSCRIPT_PATH in configurations.py (see the comment above it for how to find the path)."
+            )
+        if not DREAM_SCRIPT.exists():
+            raise FileNotFoundError(f"dream script not found: {DREAM_SCRIPT}")
+
+        command = [
+            rscript,
+            str(DREAM_SCRIPT),
+            str(DEG_EXPRESSION_PATH),
+            str(DEG_SAMPLES_PATH),
+            str(DEG_RESULTS_PATH),
+            "TRUE" if DEG_INCLUDE_TIME else "FALSE",
+        ]
+        log.info("Running dream in R (one mixed model per gene -- this takes hours) ...")
+        log.info("Command: %s", " ".join(command))
+
+        # No output capture: R's messages and progress bar appear live in the terminal
+        completed = subprocess.run(command)
+        if completed.returncode != 0:
+            raise RuntimeError(
+                f"The R dream script stopped with an error (exit code {completed.returncode}). "
+                f"Read the R messages above this line in the terminal."
+            )
+        if not DEG_RESULTS_PATH.exists():
+            raise FileNotFoundError(f"R finished but did not write {DEG_RESULTS_PATH}")
+
+        save_json(current_settings, DEG_SETTINGS_PATH, logger=log)
+
+        # The temporary expression file is no longer needed (and is large)
+        DEG_EXPRESSION_PATH.unlink(missing_ok=True)
+        log.info("dream finished; temporary file %s deleted", DEG_EXPRESSION_PATH.name)
+
+    # 4. Apply the cut-offs to dream's full results
+    results = pd.read_csv(DEG_RESULTS_PATH, sep="\t")
+    passes = (results["adj.P.Val"] < DEG_FDR_THRESHOLD) & (results["logFC"].abs() > DEG_LOGFC_THRESHOLD)
+    candidates = results.loc[passes].sort_values("P.Value").copy()
+
+    # keep only names that exist as gene columns in the ML table
+    candidates = candidates[candidates["Gene"].isin(gene_columns)]
+    candidates["direction"] = np.where(candidates["logFC"] > 0, "up in SLE", "down in SLE")
+    candidates[["Gene", "logFC", "AveExpr", "P.Value", "adj.P.Val", "direction"]].to_csv(
+        DEG_CANDIDATES_PATH, index=False
+    )
+
+    candidate_genes = candidates["Gene"].tolist()
+    log.info(
+        "dream candidates (adj.P.Val < %.2f and |logFC| > %.1f): %d genes (%d up, %d down in SLE)",
+        DEG_FDR_THRESHOLD,
+        DEG_LOGFC_THRESHOLD,
+        len(candidate_genes),
+        int((candidates["logFC"] > 0).sum()),
+        int((candidates["logFC"] < 0).sum()),
+    )
+    log.info("saved -> %s", DEG_CANDIDATES_PATH.name)
+
+    if not candidate_genes:
+        raise RuntimeError("dream found no genes passing the cut-offs; the pipeline cannot continue.")
+
+    return candidate_genes
+
+
+# ---------------------------------------------------------------------------
 # Stability filter
 # ---------------------------------------------------------------------------
 
@@ -1048,8 +1183,8 @@ def run_outer_benchmark(
             # Step 1: try every feature selector directly on the fold's full
             # gene set. (A fold-level bootstrap stability pre-filter used to
             # run here first, narrowing the candidate pool before selection -
-            # removed after reviewing real results on this 44-gene panel,
-            # where the filter's 70% threshold rarely passed naturally and
+            # removed after reviewing real results, where the filter's
+            # 70% threshold rarely passed naturally and
             # the fallback path was doing most of the work instead of the
             # intended stability logic.)
             for fs_name in fs_methods:
@@ -1202,7 +1337,7 @@ def build_final_signature(
 
     Unlike the outer-fold benchmark loop, this keeps the winning method's
     own actual selected genes directly - no separate elbow-curve re-sizing
-    step, consistent with how Phase 2 now works.
+    step, the same rule as in the outer benchmark (run_outer_benchmark).
 
     Returns:
     - fs_method
@@ -1383,9 +1518,6 @@ def train_final_model(
 # Held-out evaluation
 # ------------------------------------------------------------------
 
-from sklearn.metrics import f1_score, roc_auc_score, accuracy_score, confusion_matrix
-import numpy as np
-
 def evaluate_on_holdout(
     fitted: dict,
     X_hold: pd.DataFrame,
@@ -1473,8 +1605,17 @@ def bootstrap_auc_ci(
     n_bootstrap: int = 1000,
     seed: int = SEED,
     logger: logging.Logger | None = None,
+    donors: np.ndarray | pd.Series | None = None,
 ) -> dict:
-    """Compute a bootstrap confidence interval for held-out AUC."""
+    """
+    Compute a bootstrap confidence interval for held-out AUC.
+
+    If donors is given (one donor ID per sample), whole donors are resampled:
+    each bootstrap draw picks donors with replacement and takes ALL samples of
+    each drawn donor together. Samples from the same donor are not independent,
+    so resampling single samples would make the interval too narrow.
+    Without donors, single samples are resampled (the older behaviour).
+    """
     log = logger or logging.getLogger()
 
     y_true = np.asarray(y_true)
@@ -1483,12 +1624,26 @@ def bootstrap_auc_ci(
     if len(y_true) != len(y_proba):
         raise ValueError("y_true and y_proba must have the same length.")
 
+    if donors is not None:
+        donors = np.asarray(donors).astype(str)
+        if len(donors) != len(y_true):
+            raise ValueError("donors must have one entry per sample (same length as y_true).")
+        unique_donors = np.unique(donors)
+        rows_by_donor = {d: np.where(donors == d)[0] for d in unique_donors}
+        resampling_unit = "donor"
+    else:
+        resampling_unit = "sample"
+
     rng = np.random.RandomState(seed)
     observed_auc = float(roc_auc_score(y_true, y_proba))
 
     boot_aucs = []
     for i in range(n_bootstrap):
-        idx = rng.choice(np.arange(len(y_true)), size=len(y_true), replace=True)
+        if donors is not None:
+            drawn_donors = rng.choice(unique_donors, size=len(unique_donors), replace=True)
+            idx = np.concatenate([rows_by_donor[d] for d in drawn_donors])
+        else:
+            idx = rng.choice(np.arange(len(y_true)), size=len(y_true), replace=True)
         if len(np.unique(y_true[idx])) < 2:
             # a resample with only one class has no AUC - skip it
             continue
@@ -1504,11 +1659,13 @@ def bootstrap_auc_ci(
         "ci_hi": ci_hi,
         "n_bootstraps": int(n_bootstrap),
         "n_valid_bootstrap": int(len(boot_aucs)),
+        "resampling_unit": resampling_unit,
         "bootstrap_aucs": [float(x) for x in boot_aucs],
     }
 
     log.info(
-        "Bootstrap AUC CI | observed AUC %.4f | 95%% CI [%.4f, %.4f] | valid bootstrap %d",
+        "Bootstrap AUC CI (resampling %ss) | observed AUC %.4f | 95%% CI [%.4f, %.4f] | valid bootstrap %d",
+        resampling_unit,
         observed_auc,
         ci_lo if ci_lo is not None else float("nan"),
         ci_hi if ci_hi is not None else float("nan"),
