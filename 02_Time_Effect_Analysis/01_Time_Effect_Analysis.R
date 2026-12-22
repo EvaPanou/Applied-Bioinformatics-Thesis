@@ -105,13 +105,13 @@ SEED          <- 42
 
 # Step 3: PERMANOVA permutations (999 -> smallest possible p = 0.001)
 RUN_PERMANOVA          <- TRUE
-PERMANOVA_PERMUTATIONS <- 999
+PERMANOVA_PERMUTATIONS <- 9
 
 # Step 5: within-donor shuffles of the timepoint labels.
 # 10 for a quick test run. With 10 shuffles the smallest possible p is
 # 1/11 = 0.09, so the test cannot reach significance yet -- switch to 100
 # for the real run (smallest possible p = 1/101 = 0.0099).
-N_PERMUTATIONS <- 10
+N_PERMUTATIONS <- 1
 # N_PERMUTATIONS <- 100
 
 # Step 7: variancePartition (one mixed model per gene -- slow)
