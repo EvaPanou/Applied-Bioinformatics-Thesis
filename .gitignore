@@ -166,3 +166,7 @@ data/r_preprocessed_datasets
 
 *.Rhistory
 *.RData
+
+# API keys -- never commit these (added by 03_AlphaGenome_Variants.ipynb)
+00_alphagenome_api_key.txt
+*api_key*.txt
