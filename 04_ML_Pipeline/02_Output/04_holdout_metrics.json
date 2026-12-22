@@ -1,0 +1,32 @@
+{
+  "auc": 0.8576238576238576,
+  "auc_ci_lower": 0.7426074168269131,
+  "auc_ci_upper": 0.9476297129755435,
+  "n_auc_bootstrap": 200,
+  "auc_ci_resampling": "donor",
+  "sensitivity": 0.7936507936507936,
+  "specificity": 0.7575757575757576,
+  "accuracy": 0.78125,
+  "f1": 0.8264462809917356,
+  "tp": 50,
+  "fp": 8,
+  "fn": 13,
+  "tn": 25,
+  "n_positive": 63,
+  "n_negative": 33,
+  "n_samples": 96,
+  "best_params": {
+    "C": 0.1,
+    "gamma": "auto"
+  },
+  "inner_cv_auc": 0.9283015384615385,
+  "panel": [
+    "IRF7",
+    "BATF2",
+    "GALM"
+  ],
+  "classifier": "svm",
+  "fs_method": "lasso",
+  "final_stability_threshold": 0.8,
+  "final_pearson_threshold": 0.9
+}
